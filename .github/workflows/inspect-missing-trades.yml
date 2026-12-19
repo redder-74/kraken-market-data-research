@@ -180,6 +180,8 @@ jobs:
               "missing_by_utc_minute": dict(sorted(by_minute.items())),
               "missing_trades": missing,
               "runtime": {
+                  "github_image_os": os.environ.get("ImageOS"),
+                  "github_image_version": os.environ.get("ImageVersion"),
                   "python": sys.version,
                   "platform": platform.platform(),
                   "zlib_build": zlib.ZLIB_VERSION,
