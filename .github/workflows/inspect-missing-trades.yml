@@ -23,7 +23,7 @@ jobs:
         shell: bash
         run: |
           python - <<'PY'
-          import bisect, collections, csv, datetime as dt, json, os, platform, sys, time, urllib.parse, urllib.request, zipfile, zlib
+          import bisect, collections, csv, io, datetime as dt, json, os, platform, sys, time, urllib.parse, urllib.request, zipfile, zlib
           from decimal import Decimal
           from pathlib import Path
 
@@ -43,26 +43,40 @@ jobs:
           def get_json(url):
               req = urllib.request.Request(url, headers={"User-Agent": "kraken-public-audit/1.0"})
               with urllib.request.urlopen(req, timeout=60) as response:
-                  return json.loads(response.read(), parse_float=Decimal)
+                  raw = response.read(2 * 1024 * 1024 + 1)
+
+              if len(raw) > 2 * 1024 * 1024:
+                  raise RuntimeError("REST response exceeded 2 MiB limit")
+
+              return json.loads(raw, parse_float=Decimal), len(raw)
 
           print("Reading and CRC-checking archive member...")
           archive = {}
-          with zipfile.ZipFile(ZIP) as zf:
-              with zf.open("XBTEUR.csv") as stream:
-                  for row in csv.reader(line.decode("utf-8").strip().split(",") for line in stream):
-                      if len(row) != 7:
-                          raise RuntimeError(f"Malformed archive row: {row!r}")
-                      ts, price, qty, side, ordertype, misc, trade_id = row
-                      if int(Decimal(ts)) == int(START.timestamp()):
-                          pass
-                      t = Decimal(ts)
-                      if Decimal(str(START.timestamp())) <= t < END_TS:
-                          tid = int(trade_id)
-                          archive[tid] = {
-                              "trade_id": tid, "timestamp": iso_ns(t),
-                              "price": str(Decimal(price)), "quantity": str(Decimal(qty)),
-                              "side": side, "order_type": ordertype, "misc": misc
-                          }
+            with zipfile.ZipFile(ZIP) as zf:
+              with zf.open("XBTEUR.csv") as raw_stream:
+                  with io.TextIOWrapper(raw_stream, encoding="utf-8", newline="") as stream:
+                      for row in csv.reader(stream):
+                          if len(row) != 7:
+                              raise RuntimeError(f"Malformed archive row: {row!r}")
+
+                          ts, price, qty, side, ordertype, misc, trade_id = row
+                          t = Decimal(ts)
+
+                          if Decimal(str(START.timestamp())) <= t < END_TS:
+                              tid = int(trade_id)
+                              if tid in archive:
+                                  raise RuntimeError(f"Duplicate archive ID: {tid}")
+
+                              archive[tid] = {
+                                  "trade_id": tid,
+                                  "timestamp": iso_ns(t),
+                                  "timestamp_decimal": str(t),
+                                  "price": str(Decimal(price)),
+                                  "quantity": str(Decimal(qty)),
+                                  "side": side,
+                                  "order_type": ordertype,
+                                  "misc": misc
+                              }
 
           print(f"Archive day records: {len(archive)}")
           rest = {}
@@ -74,14 +88,13 @@ jobs:
 
           while pages < 100:
               query = urllib.parse.urlencode({"pair": "XXBTZEUR", "since": str(cursor)})
-              req = urllib.request.Request(
-                  "https://api.kraken.com/0/public/Trades?" + query,
-                  headers={"User-Agent": "kraken-public-audit/1.0"}
+              payload, page_bytes = get_json(
+                  "https://api.kraken.com/0/public/Trades?" + query
               )
-              with urllib.request.urlopen(req, timeout=60) as response:
-                  raw = response.read()
-              response_bytes += len(raw)
-              payload = json.loads(raw, parse_float=Decimal)
+              response_bytes += page_bytes
+
+              if response_bytes > 64 * 1024 * 1024:
+                  raise RuntimeError("REST total response-byte limit exceeded")
               if payload.get("error"):
                   raise RuntimeError(payload["error"])
               result = payload["result"]
@@ -132,9 +145,7 @@ jobs:
           by_minute = collections.Counter(x["timestamp"][:16] for x in missing)
 
           archive_by_time = sorted(
-              (Decimal(v["timestamp_decimal"]) if "timestamp_decimal" in v else
-               Decimal(str(dt.datetime.fromisoformat(v["timestamp"].replace("Z","+00:00")).timestamp())),
-               v["trade_id"])
+              (Decimal(v["timestamp_decimal"]), v["trade_id"])
               for v in archive.values()
           )
           archive_times = [x[0] for x in archive_by_time]
