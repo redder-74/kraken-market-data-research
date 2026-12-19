@@ -52,7 +52,7 @@ jobs:
 
           print("Reading and CRC-checking archive member...")
           archive = {}
-            with zipfile.ZipFile(ZIP) as zf:
+          with zipfile.ZipFile(ZIP) as zf:
               with zf.open("XBTEUR.csv") as raw_stream:
                   with io.TextIOWrapper(raw_stream, encoding="utf-8", newline="") as stream:
                       for row in csv.reader(stream):
