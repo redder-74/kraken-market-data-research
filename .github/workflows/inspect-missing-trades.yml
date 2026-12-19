@@ -80,7 +80,7 @@ jobs:
 
           print(f"Archive day records: {len(archive)}")
           rest = {}
-          cursor = START_NS
+          cursor = START_NS - 1
           pages = 0
           boundary_repeats = 0
           end_seen = False
