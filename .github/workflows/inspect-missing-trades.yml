@@ -50,17 +50,35 @@ jobs:
 
               return json.loads(raw, parse_float=Decimal), len(raw)
 
+          
           print("Reading and CRC-checking archive member...")
           archive = {}
           with zipfile.ZipFile(ZIP) as zf:
               with zf.open("XBTEUR.csv") as raw_stream:
-                  with io.TextIOWrapper(raw_stream, encoding="utf-8", newline="") as stream:
-                      for row in csv.reader(stream):
+                  with io.TextIOWrapper(raw_stream, encoding="utf-8-sig", newline="") as stream:
+                      for row_number, row in enumerate(csv.reader(stream), start=1):
+                          if not row:
+                              continue
+
                           if len(row) != 7:
-                              raise RuntimeError(f"Malformed archive row: {row!r}")
+                              raise RuntimeError(
+                                  f"Malformed archive row {row_number}: {row!r}"
+                              )
 
                           ts, price, qty, side, ordertype, misc, trade_id = row
-                          t = Decimal(ts)
+
+                          # Algunas exportaciones pueden incluir una cabecera.
+                          if not archive and ts.strip().lower() in {"timestamp", "time"}:
+                              print(f"CSV header detected at row {row_number}: {row!r}")
+                              continue
+
+                          try:
+                              t = Decimal(ts.strip())
+                          except Exception as exc:
+                              raise RuntimeError(
+                                  f"Non-numeric timestamp at archive row "
+                                  f"{row_number}: {row!r}"
+                              ) from exc
 
                           if Decimal(str(START.timestamp())) <= t < END_TS:
                               tid = int(trade_id)
@@ -79,6 +97,7 @@ jobs:
                               }
 
           print(f"Archive day records: {len(archive)}")
+
           rest = {}
           cursor = START_NS - 1
           pages = 0
