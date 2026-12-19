@@ -1,0 +1,215 @@
+name: Inspect missing Kraken trades
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Download and verify archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          URL="https://github.com/redder-74/kraken-market-data-research/releases/download/v1.0.0/Kraken_Trades_2026Q2.zip"
+          curl -L --fail --retry 3 "$URL" -o "$RUNNER_TEMP/kraken.zip"
+          echo "4adddad07b0dbe11891a25137c1adfc11a9a5f63798680a6b88eae2b3a867cf9  $RUNNER_TEMP/kraken.zip" | sha256sum -c -
+
+      - name: Inspect missing trades
+        shell: bash
+        run: |
+          python - <<'PY'
+          import bisect, collections, csv, datetime as dt, json, os, platform, sys, time, urllib.parse, urllib.request, zipfile, zlib
+          from decimal import Decimal
+          from pathlib import Path
+
+          DAY = "2026-06-23"
+          START = dt.datetime.fromisoformat(DAY).replace(tzinfo=dt.timezone.utc)
+          END = START + dt.timedelta(days=1)
+          START_NS = int(START.timestamp()) * 1_000_000_000
+          END_TS = Decimal(str(END.timestamp()))
+          ZIP = Path(os.environ["RUNNER_TEMP"]) / "kraken.zip"
+
+          def iso_ns(value):
+              ns = int(Decimal(value) * Decimal(1_000_000_000))
+              seconds, nanos = divmod(ns, 1_000_000_000)
+              stamp = dt.datetime.fromtimestamp(seconds, dt.timezone.utc)
+              return stamp.strftime("%Y-%m-%dT%H:%M:%S") + f".{nanos:09d}Z"
+
+          def get_json(url):
+              req = urllib.request.Request(url, headers={"User-Agent": "kraken-public-audit/1.0"})
+              with urllib.request.urlopen(req, timeout=60) as response:
+                  return json.loads(response.read(), parse_float=Decimal)
+
+          print("Reading and CRC-checking archive member...")
+          archive = {}
+          with zipfile.ZipFile(ZIP) as zf:
+              with zf.open("XBTEUR.csv") as stream:
+                  for row in csv.reader(line.decode("utf-8").strip().split(",") for line in stream):
+                      if len(row) != 7:
+                          raise RuntimeError(f"Malformed archive row: {row!r}")
+                      ts, price, qty, side, ordertype, misc, trade_id = row
+                      if int(Decimal(ts)) == int(START.timestamp()):
+                          pass
+                      t = Decimal(ts)
+                      if Decimal(str(START.timestamp())) <= t < END_TS:
+                          tid = int(trade_id)
+                          archive[tid] = {
+                              "trade_id": tid, "timestamp": iso_ns(t),
+                              "price": str(Decimal(price)), "quantity": str(Decimal(qty)),
+                              "side": side, "order_type": ordertype, "misc": misc
+                          }
+
+          print(f"Archive day records: {len(archive)}")
+          rest = {}
+          cursor = START_NS
+          pages = 0
+          boundary_repeats = 0
+          end_seen = False
+          response_bytes = 0
+
+          while pages < 100:
+              query = urllib.parse.urlencode({"pair": "XXBTZEUR", "since": str(cursor)})
+              req = urllib.request.Request(
+                  "https://api.kraken.com/0/public/Trades?" + query,
+                  headers={"User-Agent": "kraken-public-audit/1.0"}
+              )
+              with urllib.request.urlopen(req, timeout=60) as response:
+                  raw = response.read()
+              response_bytes += len(raw)
+              payload = json.loads(raw, parse_float=Decimal)
+              if payload.get("error"):
+                  raise RuntimeError(payload["error"])
+              result = payload["result"]
+              pair_key = next(k for k in result if k != "last")
+              rows = result[pair_key]
+              pages += 1
+              if not rows:
+                  raise RuntimeError("REST returned an empty page before end boundary")
+              for row in rows:
+                  if len(row) != 7:
+                      raise RuntimeError(f"Unexpected REST row shape: {row!r}")
+                  price, qty, timestamp, side, ordertype, misc, trade_id = row
+                  timestamp = Decimal(timestamp)
+                  tid = int(trade_id)
+                  if timestamp >= END_TS:
+                      end_seen = True
+                      continue
+                  if timestamp < Decimal(str(START.timestamp())):
+                      continue
+                  if tid in rest:
+                      boundary_repeats += 1
+                      continue
+                  rest[tid] = {
+                      "trade_id": tid, "timestamp": iso_ns(timestamp),
+                      "timestamp_decimal": str(timestamp),
+                      "price": str(Decimal(price)), "quantity": str(Decimal(qty)),
+                      "side": side, "order_type": ordertype, "misc": misc
+                  }
+              new_cursor = int(result["last"])
+              if new_cursor <= cursor:
+                  raise RuntimeError("REST cursor did not advance")
+              cursor = new_cursor
+              if end_seen:
+                  break
+              time.sleep(1.1)
+
+          if not end_seen:
+              raise RuntimeError("REST end boundary was not observed")
+
+          missing_ids = sorted(set(rest) - set(archive))
+          archive_only = sorted(set(archive) - set(rest))
+          missing = [rest[i] for i in missing_ids]
+          missing.sort(key=lambda x: (x["timestamp"], x["trade_id"]))
+
+          by_side = collections.Counter(x["side"] for x in missing)
+          by_type = collections.Counter(x["order_type"] for x in missing)
+          by_misc = collections.Counter(x["misc"] for x in missing)
+          by_minute = collections.Counter(x["timestamp"][:16] for x in missing)
+
+          archive_by_time = sorted(
+              (Decimal(v["timestamp_decimal"]) if "timestamp_decimal" in v else
+               Decimal(str(dt.datetime.fromisoformat(v["timestamp"].replace("Z","+00:00")).timestamp())),
+               v["trade_id"])
+              for v in archive.values()
+          )
+          archive_times = [x[0] for x in archive_by_time]
+
+          for item in missing:
+              t = Decimal(item["timestamp_decimal"])
+              pos = bisect.bisect_left(archive_times, t)
+              neighbors = {}
+              for label, idx in (("before", pos - 1), ("after", pos)):
+                  if 0 <= idx < len(archive_by_time):
+                      neighbors[label] = archive[archive_by_time[idx][1]]
+              item["archive_time_neighbors"] = neighbors
+              item["archive_id_before"] = archive.get(item["trade_id"] - 1)
+              item["archive_id_after"] = archive.get(item["trade_id"] + 1)
+              item.pop("timestamp_decimal", None)
+
+          report = {
+              "status": "completed",
+              "day_utc": DAY,
+              "archive_member": "XBTEUR.csv",
+              "archive_day_rows": len(archive),
+              "rest_unique_trades": len(rest),
+              "rest_pages": pages,
+              "rest_boundary_repeats": boundary_repeats,
+              "rest_response_bytes": response_bytes,
+              "missing_from_archive_count": len(missing),
+              "archive_only_count": len(archive_only),
+              "missing_ids": missing_ids,
+              "missing_side_counts": dict(by_side),
+              "missing_order_type_counts": dict(by_type),
+              "missing_misc_counts": dict(by_misc),
+              "missing_by_utc_minute": dict(sorted(by_minute.items())),
+              "missing_trades": missing,
+              "runtime": {
+                  "python": sys.version,
+                  "platform": platform.platform(),
+                  "zlib_build": zlib.ZLIB_VERSION,
+                  "zlib_runtime": zlib.ZLIB_RUNTIME_VERSION
+              }
+          }
+          Path("missing-trades-report.json").write_text(
+              json.dumps(report, indent=2), encoding="utf-8"
+          )
+          with open("missing-trades-summary.md", "w", encoding="utf-8") as f:
+              f.write("# Kraken missing-trades investigation\n\n")
+              f.write(f"- Day UTC: {DAY}\n")
+              f.write(f"- REST trades: {len(rest)}\n")
+              f.write(f"- Archive trades: {len(archive)}\n")
+              f.write(f"- Missing from archive: {len(missing)}\n")
+              f.write(f"- Archive-only: {len(archive_only)}\n")
+              f.write(f"- REST pages: {pages}\n")
+              f.write(f"- Side counts: `{dict(by_side)}`\n")
+              f.write(f"- Order type counts: `{dict(by_type)}`\n")
+              f.write(f"- Misc counts: `{dict(by_misc)}`\n\n")
+              f.write("## Missing trade details\n\n")
+              f.write("| ID | UTC timestamp | Price | Qty BTC | Side | Order type | Misc |\n")
+              f.write("|---:|---|---:|---:|---|---|---|\n")
+              for x in missing:
+                  f.write(f"| {x['trade_id']} | {x['timestamp']} | {x['price']} | {x['quantity']} | {x['side']} | {x['order_type']} | {x['misc']} |\n")
+          print(json.dumps({
+              "status": "completed",
+              "missing_count": len(missing),
+              "side_counts": dict(by_side),
+              "order_type_counts": dict(by_type),
+              "misc_counts": dict(by_misc),
+              "pages": pages,
+              "report": "missing-trades-report.json"
+          }, indent=2))
+          PY
+
+      - name: Upload investigation report
+        uses: actions/upload-artifact@v4
+        with:
+          name: kraken-missing-trades-investigation
+          path: |
+            missing-trades-report.json
+            missing-trades-summary.md
+          retention-days: 7
